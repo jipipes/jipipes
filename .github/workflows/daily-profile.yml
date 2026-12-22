@@ -1,118 +1,432 @@
-name: Daily neon profile
+name: Daily Neon Profile
+
 on:
   workflow_dispatch:
   schedule:
     - cron: '17 14 * * *'
+
 permissions:
   contents: write
+
 concurrency: neon-profile
+
 jobs:
   refresh:
     if: github.repository == 'jipipes/jipipes' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Prepare original design and dependencies
+
+      - name: Prepare original design
         run: |
           git fetch --depth=1 origin 4024cf819876453ab64c805761cd5fb6d28f1acf
           git show 4024cf819876453ab64c805761cd5fb6d28f1acf:jipipes-profile.gif > template.gif
+
           python -m pip install Pillow==12.2.0
-          if [ ! -f /usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf ]; then
-            sudo apt-get update && sudo apt-get install -y fonts-dejavu-core
+
+          if [ ! -f /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf ]; then
+            sudo apt-get update
+            sudo apt-get install -y fonts-dejavu-core
           fi
-      - name: Draw public calendar
+
+      - name: Generate animated profile
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           python - <<'PY'
-          import datetime as dt, itertools, json, math, os, urllib.request
-          from pathlib import Path
           from PIL import Image, ImageDraw, ImageFont
-          today = dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).date()
-          start = today.replace(month=1, day=1)
+          from datetime import datetime, timedelta, timezone
+          from itertools import groupby
+          from pathlib import Path
+          import urllib.request
+          import json
+          import math
+          import os
+
+          # ──────────────────────────────
+          # CONFIGURATION
+          # ──────────────────────────────
+
+          username = 'jipipes'
+
+          end = datetime.now(timezone(timedelta(hours=9))).date()
+          start = end.replace(month=1, day=1)
+
+          green = '#55ffa2'
+          muted = '#91a8af'
+          blue = '#63b5ff'
+          white = '#e6edf3'
+          bg = '#050c10'
+
+          # ──────────────────────────────
+          # GITHUB ACTIVITY
+          # ──────────────────────────────
+
           query = """
-          query($from:DateTime!, $to:DateTime!) {
-            user(login:"jipipes") {
-              repositories(privacy:PUBLIC, ownerAffiliations:[OWNER]) { totalCount }
+          query($login:String!, $from:DateTime!, $to:DateTime!) {
+            user(login:$login) {
+              repositories(
+                privacy:PUBLIC,
+                ownerAffiliations:[OWNER]
+              ) {
+                totalCount
+              }
               contributionsCollection(from:$from,to:$to) {
-                contributionCalendar { weeks { contributionDays { date contributionCount contributionLevel } } }
+                contributionCalendar {
+                  weeks {
+                    contributionDays {
+                      date
+                      contributionCount
+                      contributionLevel
+                    }
+                  }
+                }
               }
             }
-          }"""
-          def fetch():
-              payload = dict(query=query, variables={'from':str(start)+'T00:00:00Z','to':str(today)+'T23:59:59Z'})
-              req = urllib.request.Request('https://api.github.com/graphql',json.dumps(payload).encode(),
-                  {'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Content-Type':'application/json'})
-              with urllib.request.urlopen(req,timeout=45) as response:
-                  result=json.load(response)
-              if result.get('errors'): raise RuntimeError(result['errors'])
-              return result['data']['user']
-          
-          def render(user):
-              weeks=user['contributionsCollection']['contributionCalendar']['weeks']
-              levels=['NONE','FIRST_QUARTILE','SECOND_QUARTILE','THIRD_QUARTILE','FOURTH_QUARTILE']
-              days={dt.date.fromisoformat(d['date']):(d['contributionCount'],levels.index(d['contributionLevel']))
-                    for w in weeks for d in w['contributionDays'] if str(start)<=d['date']<=str(today)}
-              dates=[start+dt.timedelta(days=i) for i in range((today-start).days+1)]
-              if sorted(days)!=dates: raise ValueError('Incomplete calendar; keeping previous image')
-              counts=[days[a][0] for a in dates]
-              best=max((len(list(group)) for active,group in itertools.groupby(counts,bool) if active),default=0)
-              values=[sum(counts),sum(map(bool,counts)),str(best)+'d',user['repositories']['totalCount']]
-              print(start,today,values)
-              source=Image.open('template.gif')
-              if source.size!=(934,1310) or source.n_frames!=82: raise ValueError('Unexpected layout')
-              def font(size,bold=False):
-                  name=('consolab' if bold else 'consola') if os.name=='nt' else '/usr/share/fonts/truetype/dejavu/DejaVuSansMono'+('-Bold' if bold else '')
-                  return ImageFont.truetype(name+'.ttf',size)
-              base=source.convert('RGB')
-              draw=ImageDraw.Draw(base)
-              bg='#050c10'; muted='#91a8af'
-              draw.rectangle((620,971,899,1002),bg)
-              draw.text((886,981),f'{start} .. {today}',muted,font(15),anchor='rt')
-              for i,value in enumerate(values):
-                  x=42+217*i
-                  draw.rectangle((x-3,1010,x+200,1063),bg)
-                  draw.text((x,1023),str(value),'#55ffa2',font(35,True),anchor='lt')
-              draw.rectangle((31,1108,901,1283),bg)
-              offset=(start.weekday()+1)%7
-              palette=['#132327','#10452e','#137a48','#21bb69','#58ff9b']
-              for index,a in enumerate(dates):
-                  week,row=divmod(offset+index,7)
-                  x,y=46+week*16,1149+row*16
-                  if a.day==1: draw.text((x,1120),a.strftime('%b'),muted,font(14),anchor='lt')
-                  draw.rounded_rectangle((x,y,x+12,y+12),2,palette[days[a][1]])
-              route=[(x,3+round(2*math.sin(x*.42))) for x in range(-1,53)]
-              route=[(x,r) for (x,y),(_,v) in zip(route,route[1:]) for r in ([y,v] if y!=v else [y])]
-              frames=[]
-              for i in range(source.n_frames):
-                  source.seek(i)
-                  frame=base.copy()
-                  frame.paste(source.convert('RGB').crop((0,0,934,310)),(0,0))
-                  d=ImageDraw.Draw(frame)
-                  for z in range(12,-1,-1):
-                      col,row=route[(i+25-z)%len(route)]
-                      if col<0: continue
-                      x,y=46+16*col,1149+16*row
-                      d.rounded_rectangle((x-1,y-1,x+13,y+13),4,(65,255-12*z,151-7*z) if z else '#9cffbb')
-                      if not z:
-                          for v in (2,9): d.rectangle((x+8,y+v,x+10,y+v+2),bg)
-                  frames.append(frame)
-              frames[0].save('jipipes-profile.gif',save_all=True,append_images=frames[1:],duration=100,loop=0,disposal=1)
-              with Image.open('jipipes-profile.gif') as check:
-                  if check.n_frames!=82 or check.info['loop']!=0: raise ValueError('Invalid animation')
-                  check.seek(81); check.load()
-          if __name__=='__main__': render(fetch())
+          }
+          """
+
+          payload = {
+              'query': query,
+              'variables': {
+                  'login': username,
+                  'from': str(start)+'T00:00:00Z',
+                  'to': str(end)+'T23:59:59Z'
+              }
+          }
+
+          request = urllib.request.Request(
+              'https://api.github.com/graphql',
+              json.dumps(payload).encode(),
+              {
+                  'Authorization': 'Bearer '+os.environ['GH_TOKEN'],
+                  'Content-Type': 'application/json'
+              }
+          )
+
+          with urllib.request.urlopen(request, timeout=45) as response:
+              result = json.load(response)
+
+          if result.get('errors'):
+              raise RuntimeError(result['errors'])
+
+          user = result['data']['user']
+
+          weeks = user['contributionsCollection']['contributionCalendar']['weeks']
+
+          days = {
+              d['date']: d
+              for week in weeks
+              for d in week['contributionDays']
+          }
+
+          dates = [
+              start + timedelta(days=i)
+              for i in range((end-start).days+1)
+          ]
+
+          counts = [
+              days[str(date)]['contributionCount']
+              for date in dates
+          ]
+
+          best = max(
+              (
+                  len(list(group))
+                  for active, group in groupby(counts, bool)
+                  if active
+              ),
+              default=0
+          )
+
+          values = [
+              sum(counts),
+              sum(map(bool, counts)),
+              f'{best}d',
+              user['repositories']['totalCount']
+          ]
+
+          print('GitHub statistics:', values)
+
+          # ──────────────────────────────
+          # ORIGINAL CAT TERMINAL
+          # ──────────────────────────────
+
+          src = Image.open('template.gif')
+
+          if src.size != (934, 1310):
+              raise ValueError('Unexpected template size')
+
+          base = src.convert('RGB')
+          draw = ImageDraw.Draw(base)
+
+          def font(size, bold=False):
+              name = 'DejaVuSans'
+              if bold:
+                  name += '-Bold'
+              return ImageFont.truetype(
+                  '/usr/share/fonts/truetype/dejavu/'+name+'.ttf',
+                  size
+              )
+
+          def put(x, y, text, size, color, bold=False):
+              draw.text(
+                  (x,y),
+                  str(text),
+                  fill=color,
+                  font=font(size,bold),
+                  anchor='lt'
+              )
+
+          # ──────────────────────────────
+          # FIELD NOTES
+          # ──────────────────────────────
+
+          notes = [
+              (
+                  'Building a data platform on Amazon EKS',
+                  'I ran Dagster jobs on dedicated nodes and automated deployments with GitHub Actions and Flux.'
+              ),
+              (
+                  'Recovering from Linux OOM failures',
+                  'I traced worker exits to memory pressure and reduced Celery concurrency from 16 to 2.'
+              ),
+              (
+                  'Resolving production database timeouts',
+                  'I added a composite index that cut query time from 8.07 seconds to 0.07 seconds.'
+              )
+          ]
+
+          draw.rectangle(
+              (20,708,914,942),
+              fill='#0d1117'
+          )
+
+          for i, (title,body) in enumerate(notes):
+              y = 721+i*73
+
+              put(20,y,f'0{i+1}',16,green)
+              put(59,y,title,17,blue,True)
+
+              size = 15
+
+              while draw.textlength(body,font=font(size)) > 842:
+                  size -= 1
+
+              put(59,y+27,body,size,white)
+
+          # ──────────────────────────────
+          # LIVE STATISTICS
+          # ──────────────────────────────
+
+          draw.rectangle(
+              (610,970,905,1004),
+              fill=bg
+          )
+
+          put(
+              655,981,
+              f'{start} .. {end}',
+              15,muted
+          )
+
+          for i,n in enumerate(values):
+              x = 42+217*i
+
+              draw.rectangle(
+                  (x-3,1010,x+199,1063),
+                  fill=bg
+              )
+
+              put(x,1023,n,32,green,True)
+
+          # ──────────────────────────────
+          # CONTRIBUTION GRAPH
+          # ──────────────────────────────
+
+          draw.rectangle(
+              (30,1107,902,1284),
+              fill=bg
+          )
+
+          palette = {
+              'NONE': '#132327',
+              'FIRST_QUARTILE': '#10452e',
+              'SECOND_QUARTILE': '#137a48',
+              'THIRD_QUARTILE': '#21bb69',
+              'FOURTH_QUARTILE': '#58ff9b'
+          }
+
+          for i,date in enumerate(dates):
+              col,row = divmod(
+                  i+(start.weekday()+1)%7,
+                  7
+              )
+
+              x = 46+16*col
+              y = 1149+16*row
+
+              if date.day == 1:
+                  put(
+                      x,1120,
+                      date.strftime('%b'),
+                      14,muted
+                  )
+
+              level = days[str(date)]['contributionLevel']
+
+              draw.rounded_rectangle(
+                  (x,y,x+12,y+12),
+                  radius=2,
+                  fill=palette[level]
+              )
+
+          # ──────────────────────────────
+          # NEON SNAKE ANIMATION
+          # ──────────────────────────────
+
+          route = []
+
+          for x in range(53):
+              y = 3+round(2*math.sin(x*.42))
+
+              if route and route[-1][1] != y:
+                  route.append((x,route[-1][1]))
+
+              route.append((x,y))
+
+          frames = []
+
+          for i in range(src.n_frames):
+              src.seek(i)
+
+              frame = base.copy()
+
+              frame.paste(
+                  src.convert('RGB').crop((0,0,934,310)),
+                  (0,0)
+              )
+
+              pen = ImageDraw.Draw(frame)
+
+              for z in range(12,-1,-1):
+                  position = (
+                      i*len(route)//src.n_frames+25-z
+                  ) % len(route)
+
+                  col,row = route[position]
+
+                  x = 46+16*col
+                  y = 1149+16*row
+
+                  color = (
+                      (65,255-12*z,151-7*z)
+                      if z else '#9cffbb'
+                  )
+
+                  pen.rounded_rectangle(
+                      (x-1,y-1,x+13,y+13),
+                      radius=4,
+                      fill=color
+                  )
+
+                  if z == 0:
+                      for v in (2,9):
+                          pen.rectangle(
+                              (x+8,y+v,x+10,y+v+2),
+                              fill=bg
+                          )
+
+              frames.append(frame)
+
+          frames[0].save(
+              'jipipes-profile.gif',
+              save_all=True,
+              append_images=frames[1:],
+              duration=100,
+              loop=0,
+              disposal=1,
+              optimize=True
+          )
+
+          with Image.open('jipipes-profile.gif') as check:
+              if check.n_frames < 2:
+                  raise ValueError('Animation generation failed')
+              check.seek(check.n_frames-1)
+              check.load()
+
+          # ──────────────────────────────
+          # NEON CONTACT ICONS
+          # ──────────────────────────────
+
+          icons = {
+              'portfolio': '''
+              <circle cx="24" cy="24" r="15"/>
+              <ellipse cx="24" cy="24" rx="7" ry="15"/>
+              <path d="M9 24H39 M12 16H36 M12 32H36"/>
+              ''',
+
+              'blog': '''
+              <path d="M24 15Q15 10 8 13V35Q16 32 24 37Z"/>
+              <path d="M24 15Q33 10 40 13V35Q32 32 24 37Z"/>
+              <path d="M24 15V37"/>
+              ''',
+
+              'linkedin': '''
+              <rect x="9" y="9" width="30" height="30" rx="5"/>
+              <circle cx="17" cy="17" r="1.5" fill="#55ffa2"/>
+              <path d="M17 22V32 M23 22V32 M23 26C23 20 32 19 32 26V32"
+                    stroke-width="3.5"/>
+              ''',
+
+              'email': '''
+              <rect x="7" y="12" width="34" height="24" rx="4"/>
+              <path d="M8 15L24 27L40 15"/>
+              '''
+          }
+
+          folder = Path('assets/icons')
+          folder.mkdir(parents=True, exist_ok=True)
+
+          for name, shape in icons.items():
+              svg = f'''<svg xmlns="http://www.w3.org/2000/svg"
+              width="48" height="48" viewBox="0 0 48 48">
+              <rect x="1" y="1" width="46" height="46"
+              rx="11" fill="#071610" stroke="#245343"/>
+              <g fill="none" stroke="#55ffa2"
+              stroke-width="2" stroke-linecap="round"
+              stroke-linejoin="round">
+              {shape}
+              </g>
+              </svg>'''
+
+              (folder/f'{name}.svg').write_text(
+                  svg,
+                  encoding='utf-8'
+              )
+
+          print('Profile and icons generated successfully.')
           PY
-      - name: Publish GIF
+
+      - name: Publish profile
         run: |
-          sed -i 's/GitHub activity through 2026-12-22/GitHub activity updated daily/g' README.md
-          git add -- jipipes-profile.gif README.md
-          if git diff --cached --quiet; then exit 0; fi
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit -m 'Refresh profile activity'
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add jipipes-profile.gif assets/icons/
+
+          if git diff --cached --quiet; then
+            echo "No changes detected."
+            exit 0
+          fi
+
+          git commit -m "Refresh neon profile and contribution graph"
           git push origin HEAD:main
