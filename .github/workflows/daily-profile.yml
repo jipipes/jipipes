@@ -1,0 +1,118 @@
+name: Daily neon profile
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 14 * * *'
+permissions:
+  contents: write
+concurrency: neon-profile
+jobs:
+  refresh:
+    if: github.repository == 'jipipes/jipipes' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare original design and dependencies
+        run: |
+          git fetch --depth=1 origin 4024cf819876453ab64c805761cd5fb6d28f1acf
+          git show 4024cf819876453ab64c805761cd5fb6d28f1acf:jipipes-profile.gif > template.gif
+          python -m pip install Pillow==12.2.0
+          if [ ! -f /usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf ]; then
+            sudo apt-get update && sudo apt-get install -y fonts-dejavu-core
+          fi
+      - name: Draw public calendar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import datetime as dt, itertools, json, math, os, urllib.request
+          from pathlib import Path
+          from PIL import Image, ImageDraw, ImageFont
+          today = dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).date()
+          start = today.replace(month=1, day=1)
+          query = """
+          query($from:DateTime!, $to:DateTime!) {
+            user(login:"jipipes") {
+              repositories(privacy:PUBLIC, ownerAffiliations:[OWNER]) { totalCount }
+              contributionsCollection(from:$from,to:$to) {
+                contributionCalendar { weeks { contributionDays { date contributionCount contributionLevel } } }
+              }
+            }
+          }"""
+          def fetch():
+              payload = dict(query=query, variables={'from':str(start)+'T00:00:00Z','to':str(today)+'T23:59:59Z'})
+              req = urllib.request.Request('https://api.github.com/graphql',json.dumps(payload).encode(),
+                  {'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Content-Type':'application/json'})
+              with urllib.request.urlopen(req,timeout=45) as response:
+                  result=json.load(response)
+              if result.get('errors'): raise RuntimeError(result['errors'])
+              return result['data']['user']
+          
+          def render(user):
+              weeks=user['contributionsCollection']['contributionCalendar']['weeks']
+              levels=['NONE','FIRST_QUARTILE','SECOND_QUARTILE','THIRD_QUARTILE','FOURTH_QUARTILE']
+              days={dt.date.fromisoformat(d['date']):(d['contributionCount'],levels.index(d['contributionLevel']))
+                    for w in weeks for d in w['contributionDays'] if str(start)<=d['date']<=str(today)}
+              dates=[start+dt.timedelta(days=i) for i in range((today-start).days+1)]
+              if sorted(days)!=dates: raise ValueError('Incomplete calendar; keeping previous image')
+              counts=[days[a][0] for a in dates]
+              best=max((len(list(group)) for active,group in itertools.groupby(counts,bool) if active),default=0)
+              values=[sum(counts),sum(map(bool,counts)),str(best)+'d',user['repositories']['totalCount']]
+              print(start,today,values)
+              source=Image.open('template.gif')
+              if source.size!=(934,1310) or source.n_frames!=82: raise ValueError('Unexpected layout')
+              def font(size,bold=False):
+                  name=('consolab' if bold else 'consola') if os.name=='nt' else '/usr/share/fonts/truetype/dejavu/DejaVuSansMono'+('-Bold' if bold else '')
+                  return ImageFont.truetype(name+'.ttf',size)
+              base=source.convert('RGB')
+              draw=ImageDraw.Draw(base)
+              bg='#050c10'; muted='#91a8af'
+              draw.rectangle((620,971,899,1002),bg)
+              draw.text((886,981),f'{start} .. {today}',muted,font(15),anchor='rt')
+              for i,value in enumerate(values):
+                  x=42+217*i
+                  draw.rectangle((x-3,1010,x+200,1063),bg)
+                  draw.text((x,1023),str(value),'#55ffa2',font(35,True),anchor='lt')
+              draw.rectangle((31,1108,901,1283),bg)
+              offset=(start.weekday()+1)%7
+              palette=['#132327','#10452e','#137a48','#21bb69','#58ff9b']
+              for index,a in enumerate(dates):
+                  week,row=divmod(offset+index,7)
+                  x,y=46+week*16,1149+row*16
+                  if a.day==1: draw.text((x,1120),a.strftime('%b'),muted,font(14),anchor='lt')
+                  draw.rounded_rectangle((x,y,x+12,y+12),2,palette[days[a][1]])
+              route=[(x,3+round(2*math.sin(x*.42))) for x in range(-1,53)]
+              route=[(x,r) for (x,y),(_,v) in zip(route,route[1:]) for r in ([y,v] if y!=v else [y])]
+              frames=[]
+              for i in range(source.n_frames):
+                  source.seek(i)
+                  frame=base.copy()
+                  frame.paste(source.convert('RGB').crop((0,0,934,310)),(0,0))
+                  d=ImageDraw.Draw(frame)
+                  for z in range(12,-1,-1):
+                      col,row=route[(i+25-z)%len(route)]
+                      if col<0: continue
+                      x,y=46+16*col,1149+16*row
+                      d.rounded_rectangle((x-1,y-1,x+13,y+13),4,(65,255-12*z,151-7*z) if z else '#9cffbb')
+                      if not z:
+                          for v in (2,9): d.rectangle((x+8,y+v,x+10,y+v+2),bg)
+                  frames.append(frame)
+              frames[0].save('jipipes-profile.gif',save_all=True,append_images=frames[1:],duration=100,loop=0,disposal=1)
+              with Image.open('jipipes-profile.gif') as check:
+                  if check.n_frames!=82 or check.info['loop']!=0: raise ValueError('Invalid animation')
+                  check.seek(81); check.load()
+          if __name__=='__main__': render(fetch())
+          PY
+      - name: Publish GIF
+        run: |
+          sed -i 's/GitHub activity through 2026-12-22/GitHub activity updated daily/g' README.md
+          git add -- jipipes-profile.gif README.md
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Refresh profile activity'
+          git push origin HEAD:main
